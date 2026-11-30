@@ -282,6 +282,65 @@ def get_recent_clicked(conn, username, limit=10):
         return [row[0] for row in cur.fetchall()]
 
 
+def create_google_tokens_table(conn):
+    """Crée la table google_tokens (tokens OAuth Google Agenda par chercheur)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS google_tokens (
+                username      TEXT PRIMARY KEY,
+                refresh_token TEXT NOT NULL,
+                access_token  TEXT,
+                expires_at    TIMESTAMPTZ
+            );
+            """
+        )
+    conn.commit()
+
+
+def upsert_google_token(conn, username, refresh_token, access_token=None, expires_at=None):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO google_tokens (username, refresh_token, access_token, expires_at)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (username) DO UPDATE SET
+                refresh_token = EXCLUDED.refresh_token,
+                access_token = EXCLUDED.access_token,
+                expires_at = EXCLUDED.expires_at;
+            """,
+            (username, refresh_token, access_token, expires_at),
+        )
+    conn.commit()
+
+
+def get_google_token(conn, username):
+    """Retourne (refresh_token, access_token, expires_at) ou None."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT refresh_token, access_token, expires_at
+            FROM google_tokens WHERE username = %s
+            """,
+            (username,),
+        )
+        return cur.fetchone()
+
+
+def set_google_access_token(conn, username, access_token, expires_at):
+    """Met à jour l'access token (le refresh token est conservé)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE google_tokens
+            SET access_token = %s, expires_at = %s
+            WHERE username = %s
+            """,
+            (access_token, expires_at, username),
+        )
+    conn.commit()
+
+
 def get_article_ids_by_openalex(conn, openalex_ids):
     """Map openalex_id -> id interne, pour les articles venant d'être insérés."""
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -296,6 +355,8 @@ if __name__ == "__main__":
         create_profiles_table(conn)
         create_clicks_table(conn)
         create_sent_articles_table(conn)
-        print("Schéma créé (extension vector + tables articles, profiles, clicks, sent_articles).")
+        create_google_tokens_table(conn)
+        print("Schéma créé (extension vector + tables articles, profiles, clicks, "
+              "sent_articles, google_tokens).")
     finally:
         conn.close()

@@ -15,12 +15,14 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from bd import (
     create_clicks_table,
+    create_google_tokens_table,
     create_profiles_table,
     create_schema,
     create_sent_articles_table,
     db_connect,
     find_top_articles,
     get_article,
+    get_google_token,
     get_profile,
     get_recent_clicked,
     insert_articles,
@@ -30,6 +32,7 @@ from bd import (
     upsert_profile,
 )
 from chatbot import ChatError, chat
+from google_oauth import GoogleNotConnected, auth_url, exchange_code
 from embed_articles import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
@@ -85,6 +88,7 @@ async def lifespan(app):
         create_profiles_table(conn, dim=EMBEDDING_DIM)
         create_clicks_table(conn)
         create_sent_articles_table(conn)
+        create_google_tokens_table(conn)
     finally:
         conn.close()
     yield
@@ -297,6 +301,68 @@ def clicked(token: str, a: str = "open"):
             )
         )
     return RedirectResponse(article_url(art), status_code=302)
+
+
+@app.get("/google/connect")
+def google_connect(username: str):
+    """Redirige vers le consentement Google pour connecter l'agenda."""
+    if len(username) > 64 or not username.strip():
+        raise HTTPException(422, "username invalide")
+    try:
+        return RedirectResponse(auth_url(username.strip()), status_code=302)
+    except GoogleNotConnected as error:
+        raise HTTPException(503, str(error)) from error
+
+
+@app.get("/google/status/{username}")
+def google_status(username: str):
+    """Indique si l'agenda Google de ce chercheur est connecté."""
+    conn = db_connect()
+    try:
+        connected = get_google_token(conn, username) is not None
+    finally:
+        conn.close()
+    return {"username": username, "connected": connected}
+
+
+@app.get("/google/callback")
+def google_callback(error: str | None = None, code: str | None = None, state: str = ""):
+    """Google rappelle ici après consentement : on stocke les tokens."""
+    if error:
+        return HTMLResponse(
+            content=(
+                "<html><body style=\"font-family:sans-serif;text-align:center;padding:3em\">"
+                f"<h2>Connexion refusée</h2><p>Google a renvoyé : {error}</p></body></html>"
+            ),
+            status_code=400,
+        )
+    if not code:
+        raise HTTPException(400, "Code d'autorisation manquant")
+    username = (state or "").strip()
+    if not username:
+        raise HTTPException(400, "state (username) manquant")
+    try:
+        exchange_code(code, username)
+    except GoogleNotConnected as e:
+        return HTMLResponse(
+            content=(
+                "<html><body style=\"font-family:sans-serif;text-align:center;padding:3em\">"
+                "<h2>Connexion impossible</h2>"
+                f"<p>{e}</p>"
+                "<p>Vérifie la clé API Calendar MCP activée et l'URI de redirection "
+                f"« {os.environ.get('APP_BASE_URL', '')}/google/callback » dans la console Google.</p>"
+                "</body></html>"
+            ),
+            status_code=502,
+        )
+    return HTMLResponse(
+        content=(
+            "<html><body style=\"font-family:sans-serif;text-align:center;padding:3em\">"
+            "<h2>Agenda connecté.</h2>"
+            "<p>Vous pouvez demander au chatbot d'ajouter des conférences "
+            "à votre agenda Google.</p></body></html>"
+        )
+    )
 
 
 @app.get("/newsletter/{username}", response_class=HTMLResponse)

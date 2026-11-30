@@ -18,6 +18,14 @@ from bd import (
 )
 from embed_articles import EMBEDDING_DIM, EMBEDDING_MODEL, embed_articles, embed_texts
 from fetch_articles import search_articles
+from google_oauth import GoogleNotConnected, get_access_token
+from mcp_client import (
+    CFP_MCP_URL,
+    GOOGLE_CALENDAR_MCP_URL,
+    McpUnavailable,
+    call_mcp_tool,
+    find_tool_matching,
+)
 from tracker import make_token
 
 
@@ -214,7 +222,7 @@ Ses intérêts de recherche actuels : {interests}
 
 Réponds en français, de façon concrète et sans superlatifs.
 
-Trois outils sont à ta disposition :
+Cinq outils sont à ta disposition :
 
 1. « recommend_articles » : interroge LE moteur de recommandation personnel du
 chercheur (similarité avec son profil). La réponse de l'outil contient, pour
@@ -241,6 +249,18 @@ explicite de l'utilisateur dans la conversation (« oui », « confirme »,
 « d'accord »). Pour toute demande de modification : propose d'abord le texte
 complet des nouveaux intérêts, puis attends la confirmation. Sans confirmation
 claire, réponds que tu attends son accord.
+
+4. « search_conferences » : cherche des conférences à venir (WikiCFP) par
+mots-clés. Utilise-la quand le chercheur parle de conférences, d'événements,
+de deadlines de soumission ou de déplacements. Les dates viennent de l'outil :
+ne les invente jamais.
+
+5. « add_conference_to_agenda » : ajoute une conférence à l'agenda Google du
+chercheur. MÊME RÈGLE HUMAN-IN-THE-LOOP que update_profile : présente d'abord
+l'événement complet (titre, dates, lieu) et n'appelle l'outil qu'après
+confirmation explicite. Utilise uniquement des dates fournies par
+search_conferences ou par l'utilisateur ; si l'outil répond que l'agenda
+n'est pas connecté, transmets le lien de connexion donné dans l'erreur.
 
 N'invente ni article ni lien : tout article cité doit venir des outils.
 """
@@ -278,6 +298,44 @@ PROFILE_TOOLS = [
                 "limit": {"type": "integer", "description": "Nombre d'articles (1 à 5)"},
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "search_conferences",
+        "description": (
+            "Recherche des conférences scientifiques à venir (nom, dates, lieu, "
+            "deadline de soumission) correspondant à des mots-clés, via WikiCFP."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keywords": {"type": "string", "description": "Mots-clés anglais, ex : 'machine learning'"},
+                "limit": {"type": "integer", "description": "Nombre de conférences (1 à 10)"},
+            },
+            "required": ["keywords"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "add_conference_to_agenda",
+        "description": (
+            "Ajoute une conférence à l'agenda Google du chercheur. À n'appeler "
+            "qu'après confirmation explicite de l'utilisateur, avec les dates "
+            "exactes issues de search_conferences."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "titre": {"type": "string"},
+                "date_debut": {"type": "string", "description": "Date de début, format JJ/MM/AAAA ou AAAA-MM-JJ"},
+                "date_fin": {"type": "string"},
+                "lieu": {"type": "string"},
+                "description": {"type": "string"},
+            },
+            "required": ["titre", "date_debut", "date_fin"],
             "additionalProperties": False,
         },
     },
@@ -354,6 +412,84 @@ def tool_search_openalex(username, query, limit=5):
     }
 
 
+def tool_search_conferences(keywords, limit=5):
+    """Conférences à venir via le serveur MCP Call For Papers (WikiCFP)."""
+    limit = max(1, min(int(limit or 5), 10))
+    keywords = str(keywords or "").strip()
+    if not keywords:
+        return {"conferences": [], "erreur": "Mots-clés vides."}
+    data = call_mcp_tool(CFP_MCP_URL, "get_events", {"keywords": keywords, "limit": limit})
+    conferences = [
+        {
+            "nom": e.get("name"),
+            "titre": e.get("title"),
+            "dates": e.get("when"),
+            "lieu": e.get("where"),
+            "deadline_soumission": e.get("submission_deadline"),
+            "lien": e.get("external_link") or e.get("wikicfp_link"),
+            "description": (e.get("description") or "")[:400],
+        }
+        for e in data.get("events", [])
+        if isinstance(e, dict)
+    ]
+    return {"conferences": conferences}
+
+
+def _parse_google_date(value):
+    """Normalise une date de conférence pour le serveur MCP Google.
+
+    Le schéma self-mode de create_event attend des chaînes ISO 8601
+    (« 2026-03-25 » ou « 2026-03-25T09:00:00 »), sans objet imbriqué.
+    Retourne (iso, est_datetime) ou None si la date est incompréhensible.
+    """
+    value = str(value or "").strip()
+    if not value:
+        return None
+    match = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", value)
+    if match:
+        return f"{match.group(3)}-{match.group(2)}-{match.group(1)}", False
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return value, False
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?", value):
+        return value, True
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?[+-]\d{2}:\d{2}", value):
+        return value, True
+    return None
+
+
+def tool_add_to_agenda(username, titre, date_debut, date_fin, lieu, description=""):
+    """Ajoute un événement à l'agenda Google via le serveur MCP hébergé par Google.
+
+    L'agenda est celui du chercheur : l'appel part avec son token OAuth
+    (en-tête Authorization Bearer). Le tool de création est découvert
+    dynamiquement ; les arguments suivent le schéma self-mode de Google
+    (startTime/endTime/allDay, dates ISO 8601 sans objet imbriqué).
+    """
+    token = get_access_token(username)
+    headers = {"Authorization": f"Bearer {token}"}
+    start = _parse_google_date(date_debut)
+    end = _parse_google_date(date_fin) or start
+    if not start:
+        raise McpUnavailable(
+            f"Date de début invalide : « {date_debut} » (formats attendus : "
+            "JJ/MM/AAAA, AAAA-MM-JJ ou datetime ISO)."
+        )
+    tool_name = find_tool_matching(GOOGLE_CALENDAR_MCP_URL, r"create.*event", headers=headers)
+    return call_mcp_tool(
+        GOOGLE_CALENDAR_MCP_URL,
+        tool_name,
+        {
+            "summary": str(titre or "").strip()[:300],
+            "startTime": start[0],
+            "endTime": end[0],
+            "allDay": not (start[1] or end[1]),
+            "location": str(lieu or "")[:200],
+            "description": str(description or "")[:1000],
+        },
+        headers=headers,
+    )
+
+
 def tool_update_profile(username, interests):
     """Met à jour les intérêts de base (appelé après confirmation humaine)."""
     embedding = embed_texts([interests])[0]
@@ -427,6 +563,25 @@ def chat_with_profile(message, history, username):
             elif call.get("name") == "search_openalex":
                 result = tool_search_openalex(username, args.get("query"), args.get("limit", 5))
                 sources, article_ids = _register_sources(result)
+            elif call.get("name") == "search_conferences":
+                try:
+                    result = tool_search_conferences(args.get("keywords"), args.get("limit", 5))
+                except McpUnavailable as error:
+                    result = {"conferences": [], "erreur": str(error)}
+            elif call.get("name") == "add_conference_to_agenda":
+                try:
+                    result = tool_add_to_agenda(
+                        username,
+                        args.get("titre"),
+                        args.get("date_debut"),
+                        args.get("date_fin"),
+                        args.get("lieu", ""),
+                        args.get("description", ""),
+                    )
+                except GoogleNotConnected as error:
+                    result = {"ok": False, "erreur": "Agenda non connecté : " + str(error)}
+                except McpUnavailable as error:
+                    result = {"ok": False, "erreur": "Agenda Google non connecté : " + str(error)}
             elif call.get("name") == "update_profile":
                 interests = str(args.get("interests") or "").strip()
                 if not interests:

@@ -205,5 +205,38 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("private connection details", result.text)
 
 
+class GoogleDateTests(unittest.TestCase):
+    """Normalisation des dates de conférences pour le MCP Google (self-mode)."""
+
+    def test_french_date(self):
+        self.assertEqual(
+            chatbot._parse_google_date("25/03/2026"),
+            ("2026-03-25", False),
+        )
+
+    def test_iso_date(self):
+        self.assertEqual(
+            chatbot._parse_google_date("2026-03-25"),
+            ("2026-03-25", False),
+        )
+
+    def test_iso_datetime(self):
+        self.assertEqual(
+            chatbot._parse_google_date("2026-03-25T09:00:00"),
+            ("2026-03-25T09:00:00", True),
+        )
+
+    def test_iso_datetime_with_offset(self):
+        self.assertEqual(
+            chatbot._parse_google_date("2026-03-25T09:00:00+01:00"),
+            ("2026-03-25T09:00:00+01:00", True),
+        )
+
+    def test_invalid_and_empty(self):
+        self.assertIsNone(chatbot._parse_google_date("mardi prochain"))
+        self.assertIsNone(chatbot._parse_google_date(""))
+        self.assertIsNone(chatbot._parse_google_date(None))
+
+
 if __name__ == "__main__":
     unittest.main()

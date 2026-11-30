@@ -1908,3 +1908,33 @@ select {
   opacity: 0.75;
   text-decoration: none;
 }
+
+/* Connexion agenda Google (sidebar, sous le profil) */
+.google-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  padding: 7px 12px;
+  border: 1px solid #2d3850;
+  border-radius: 8px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: #9aa8c2;
+  text-decoration: none;
+  transition: border-color 0.15s, color 0.15s;
+}
+.google-status:hover,
+.google-status:focus-visible {
+  border-color: var(--accent);
+  color: #e1e7f4;
+}
+.google-status.connected {
+  color: #7fd1a8;
+  border-color: #2b5e44;
+}
+.google-status.connected:hover,
+.google-status.connected:focus-visible {
+  color: #a4e5c3;
+  border-color: #3a8a63;
+}

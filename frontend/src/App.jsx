@@ -530,6 +530,7 @@ export default function App() {
   const [newsletterLimit, setNewsletterLimit] = useState(5);
   const [generating, setGenerating] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [googleConnected, setGoogleConnected] = useState(null);
   const [messages, setMessages] = useState([]);
   const [chatIds, setChatIds] = useState([]);
   const [chatBusy, setChatBusy] = useState(false);
@@ -579,6 +580,30 @@ export default function App() {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
+  }, [username]);
+  useEffect(() => {
+    if (!username) {
+      setGoogleConnected(null);
+      return;
+    }
+    const controller = new AbortController();
+    const refresh = () =>
+      request(`/google/status/${encodeURIComponent(username)}`, {
+        signal: controller.signal,
+      })
+        .then((data) => {
+          if (!controller.signal.aborted)
+            setGoogleConnected(Boolean(data.connected));
+        })
+        .catch(() => {});
+    refresh();
+    // Rafraîchit au retour sur l'onglet : la connexion se fait
+    // dans un autre onglet (consentement Google).
+    window.addEventListener("focus", refresh);
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", refresh);
+    };
   }, [username]);
   useEffect(() => () => activeChat.current?.abort(), []);
 
@@ -810,6 +835,29 @@ export default function App() {
             <span>Espace de recherche local</span>
           </div>
         </div>
+        {profile &&
+          (googleConnected ? (
+            <a
+              className="google-status connected"
+              href={`/api/google/connect?username=${encodeURIComponent(profile.username)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Reconnecter ou changer de compte Google"
+            >
+              <Icon name="check" size={16} />
+              Agenda Google connecté
+            </a>
+          ) : (
+            <a
+              className="google-status"
+              href={`/api/google/connect?username=${encodeURIComponent(profile.username)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <Icon name="calendar" size={16} />
+              Connecter mon agenda Google
+            </a>
+          ))}
       </aside>
 
       <div className="workspace">
