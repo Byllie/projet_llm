@@ -3,6 +3,30 @@ import Icon from "./Icon.jsx";
 import { rememberUsername, request, safeUrl, savedUsername } from "./api.js";
 
 const profilePath = (username) => `/profiles/${encodeURIComponent(username)}`;
+const linkPattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+
+function MessageText({ content }) {
+  const parts = [];
+  let index = 0;
+  let match;
+  linkPattern.lastIndex = 0;
+  while ((match = linkPattern.exec(content)) !== null) {
+    if (match.index > index) parts.push(content.slice(index, match.index));
+    const url = safeUrl(match[2]);
+    parts.push(
+      url ? (
+        <a key={`${match.index}-${url}`} href={url} target="_blank" rel="noopener noreferrer">
+          {match[1]}
+        </a>
+      ) : (
+        match[0]
+      ),
+    );
+    index = linkPattern.lastIndex;
+  }
+  if (index < content.length) parts.push(content.slice(index));
+  return <p>{parts}</p>;
+}
 const formatDate = (value) => {
   if (!value) return "Date non renseignée";
   const date = new Date(value);
@@ -269,7 +293,8 @@ function CollectForm({ busy, onClose, onCollect }) {
 
 function ArticleCard({ article, onDiscuss }) {
   const [expanded, setExpanded] = useState(false);
-  const url = safeUrl(article.doi || article.openalex_id);
+  const url = safeUrl(article.tracked_url) || safeUrl(article.doi || article.openalex_id);
+  const rejectUrl = safeUrl(article.reject_url);
   return (
     <article className="article-card">
       <div className="article-meta">
@@ -314,6 +339,17 @@ function ArticleCard({ article, onDiscuss }) {
           En discuter
         </button>
       </div>
+      {rejectUrl && (
+        <a
+          className="text-button reject-link"
+          href={rejectUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Ce clic recentre votre profil sur vos autres intérêts"
+        >
+          Cet article ne m’intéresse pas
+        </a>
+      )}
     </article>
   );
 }
@@ -410,12 +446,12 @@ function ChatPanel({ messages, busy, onSend, onClose, onReset }) {
             <span className="message-label">
               {message.role === "user" ? "Vous" : "Scholar Assistant"}
             </span>
-            <p>{message.content}</p>
+            <MessageText content={message.content} />
             {message.sources?.length > 0 && (
               <div className="chat-sources">
                 <span>Sources citées</span>
                 {message.sources.map((source) => {
-                  const url = safeUrl(source.doi);
+                  const url = safeUrl(source.tracked_url) || safeUrl(source.doi);
                   return url ? (
                     <a
                       key={source.id}
@@ -674,6 +710,7 @@ export default function App() {
         signal: controller.signal,
         body: JSON.stringify({
           message,
+          username,
           history,
           article_ids: article ? [article.id] : chatIds,
         }),

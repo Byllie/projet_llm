@@ -5,8 +5,11 @@ services:
       POSTGRES_DB: scholar
       POSTGRES_USER: scholar
       POSTGRES_PASSWORD: scholar
-    ports:
-      - "5432:5432"
+    # Pas de publication de port : la base n'est joignable que sur le réseau
+    # interne (db:5432). Le port 5432 de la machine reste libre.
+    # Pour un accès direct depuis l'hôte, décommenter :
+    # ports:
+    #   - "5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -68,3 +71,11 @@ services:
 
 volumes:
   pgdata:
+
+# Sous-réseau explicite : contourne l'épuisement des pools d'adresses Docker
+# (sans ceci, la création du réseau échoue si les pools par défaut sont saturés).
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.89.0.0/24

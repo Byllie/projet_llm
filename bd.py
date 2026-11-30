@@ -179,7 +179,11 @@ def find_top_articles(conn, username, limit):
 
 
 def create_clicks_table(conn):
-    """Crée la table clicks (journal des clics sur les liens trackés)."""
+    """Crée la table clicks (journal des clics sur les liens trackés).
+
+    action : 'open' (lecture, poids positif) ou 'less' (pas intéressé,
+    poids négatif qui annule l'effet d'un clic).
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -187,18 +191,20 @@ def create_clicks_table(conn):
                 id         SERIAL PRIMARY KEY,
                 username   TEXT NOT NULL,
                 article_id INTEGER NOT NULL REFERENCES articles(id),
+                action     TEXT NOT NULL DEFAULT 'open',
                 clicked_at TIMESTAMPTZ DEFAULT now()
             );
             """
         )
+        cur.execute("ALTER TABLE clicks ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'open';")
     conn.commit()
 
 
-def log_click(conn, username, article_id):
+def log_click(conn, username, article_id, action="open"):
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO clicks (username, article_id) VALUES (%s, %s)",
-            (username, article_id),
+            "INSERT INTO clicks (username, article_id, action) VALUES (%s, %s, %s)",
+            (username, article_id, action),
         )
     conn.commit()
 
@@ -261,19 +267,26 @@ def update_profile_embedding(conn, username, article_id, weight=0.1):
 
 
 def get_recent_clicked(conn, username, limit=10):
-    """Titres des derniers articles cliqués par l'utilisateur (ordre récent)."""
+    """Titres des derniers articles réellement lus (action 'open' uniquement)."""
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT a.name
             FROM clicks c JOIN articles a ON a.id = c.article_id
-            WHERE c.username = %s
+            WHERE c.username = %s AND c.action = 'open'
             ORDER BY c.clicked_at DESC
             LIMIT %s
             """,
             (username, limit),
         )
         return [row[0] for row in cur.fetchall()]
+
+
+def get_article_ids_by_openalex(conn, openalex_ids):
+    """Map openalex_id -> id interne, pour les articles venant d'être insérés."""
+    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT id, openalex_id FROM articles WHERE openalex_id = ANY(%s)", (openalex_ids,))
+        return {row["openalex_id"]: row["id"] for row in cur.fetchall()}
 
 
 if __name__ == "__main__":

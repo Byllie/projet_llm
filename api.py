@@ -57,6 +57,7 @@ class Message(BaseModel):
 
 class ChatRequest(BaseModel):
     message: Text
+    username: str | None = Field(default=None, min_length=1, max_length=64)
     history: list[Message] = Field(default_factory=list, max_length=12)
     article_ids: list[ArticleId] = Field(default_factory=list, max_length=5)
 
@@ -66,6 +67,8 @@ class Source(BaseModel):
     title: str
     doi: str | None
     authors: list[str]
+    tracked_url: str | None = None
+    reject_url: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -202,7 +205,13 @@ def recommendations(username: str, limit: int = 10):
     try:
         if not get_profile(conn, username):
             raise HTTPException(404, "Profil inconnu")
-        return find_top_articles(conn, username, limit)
+        results = []
+        for art in find_top_articles(conn, username, limit):
+            art = dict(art)
+            art["tracked_url"] = f"{BASE_URL}/r/{make_token(username, art['id'])}"
+            art["reject_url"] = f"{BASE_URL}/r/{make_token(username, art['id'])}?a=less"
+            results.append(art)
+        return results
     finally:
         conn.close()
 
@@ -221,7 +230,10 @@ def generate_newsletter(username: str, limit: int = 10):
 
         content = generate_content(profile[0], articles)
         tracked_urls = {
-            a["openalex_id"]: f"{BASE_URL}/r/{make_token(username, a['id'])}"
+            a["openalex_id"]: {
+                "url": f"{BASE_URL}/r/{make_token(username, a['id'])}",
+                "reject_url": f"{BASE_URL}/r/{make_token(username, a['id'])}?a=less",
+            }
             for a in articles
         }
         html = build_newsletter_html(username, profile[0], articles, content, tracked_urls)
@@ -235,7 +247,8 @@ def generate_newsletter(username: str, limit: int = 10):
                     "name": a["name"],
                     "abstract": a["abstract"],
                     "accroche": content["accroches"].get(short_id(a["openalex_id"]), ""),
-                    "tracked_url": tracked_urls[a["openalex_id"]],
+                    "tracked_url": tracked_urls[a["openalex_id"]]["url"],
+                    "reject_url": tracked_urls[a["openalex_id"]]["reject_url"],
                     "similarity": a["similarity"],
                 }
                 for a in articles
@@ -247,23 +260,42 @@ def generate_newsletter(username: str, limit: int = 10):
 
 
 @app.get("/r/{token}")
-def clicked(token: str):
-    """Enregistre le clic, affine l'embedding du profil, redirige vers l'article."""
+def clicked(token: str, a: str = "open"):
+    """Lien tracké : enregistre l'action, ajuste l'embedding, redirige.
+
+    a=open (défaut) : lecture — l'embedding du profil glisse de 10 % vers
+    l'article, puis redirection vers l'article.
+    a=less : « cet article ne m'intéresse pas » — poids négatif équivalent
+    qui annule l'effet d'un clic, puis page de confirmation.
+    """
     try:
         payload = read_token(token)
     except Exception:
         raise HTTPException(400, "Lien invalide ou expiré")
     username, article_id = payload["u"], payload["a"]
+    action = "less" if a == "less" else "open"
 
     conn = db_connect()
     try:
         art = get_article(conn, article_id)
         if not art:
             raise HTTPException(404, "Article inconnu")
-        log_click(conn, username, article_id)
-        update_profile_embedding(conn, username, article_id, weight=EMBEDDING_WEIGHT)
+        log_click(conn, username, article_id, action=action)
+        weight = EMBEDDING_WEIGHT if action == "open" else -EMBEDDING_WEIGHT
+        update_profile_embedding(conn, username, article_id, weight=weight)
     finally:
         conn.close()
+
+    if action == "less":
+        return HTMLResponse(
+            content=(
+                "<html><body style=\"font-family:sans-serif;text-align:center;padding:3em\">"
+                "<h2>C'est noté.</h2>"
+                "<p>Cet article ne vous sera plus proposé, et votre profil a été"
+                " recentré sur vos autres intérêts.</p>"
+                "<p><a href=\"/\">Retour au site</a></p></body></html>"
+            )
+        )
     return RedirectResponse(article_url(art), status_code=302)
 
 
@@ -296,6 +328,7 @@ def post_chat(request: ChatRequest):
             request.message,
             [message.model_dump() for message in request.history],
             list(dict.fromkeys(request.article_ids)),
+            username=request.username,
         )
     except ChatError as error:
         raise HTTPException(error.status_code, str(error)) from error

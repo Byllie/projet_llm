@@ -1900,3 +1900,11 @@ select {
   display: flex;
   margin: 20px auto 0;
 }
+
+.reject-link {
+  display: inline-block;
+  margin-top: 10px;
+  font-size: 0.85rem;
+  opacity: 0.75;
+  text-decoration: none;
+}

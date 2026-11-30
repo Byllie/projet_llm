@@ -8,8 +8,17 @@ import re
 import requests
 from psycopg2.extras import RealDictCursor
 
-from bd import db_connect
-from embed_articles import EMBEDDING_DIM, EMBEDDING_MODEL
+from bd import (
+    db_connect,
+    find_top_articles,
+    get_article_ids_by_openalex,
+    get_profile,
+    insert_articles,
+    upsert_profile,
+)
+from embed_articles import EMBEDDING_DIM, EMBEDDING_MODEL, embed_articles, embed_texts
+from fetch_articles import search_articles
+from tracker import make_token
 
 
 class ChatError(Exception):
@@ -168,7 +177,16 @@ def generate_answer(message, history, articles):
     return {"answer": result["answer"], "sources": sources, "article_ids": ordered_ids}
 
 
-def chat(message, history, article_ids):
+def chat(message, history, article_ids, username=None):
+    """Répond en mode profil (tools) ou en mode bibliothèque (RAG).
+
+    username fourni sans articles ciblés : assistance personnelle sur le
+    moteur de recommandation du chercheur (tools : recommandations avec
+    liens trackés, modification du profil avec confirmation humaine).
+    Sinon : recherche RAG existante sur le pool d'articles.
+    """
+    if username and not article_ids:
+        return chat_with_profile(message, history, username)
     articles = retrieve_articles(message, article_ids)
     if not articles:
         return {
@@ -176,3 +194,248 @@ def chat(message, history, article_ids):
             "sources": [], "article_ids": [],
         }
     return generate_answer(message, history, articles)
+
+
+# ------------------------------------------------- Assistant personnel (tools)
+
+
+def article_links(username, article_id):
+    """Liens trackés (lecture / pas intéressé) pour un article et un profil."""
+    base = os.environ.get("APP_BASE_URL", "http://localhost:8000")
+    token = make_token(username, article_id)
+    return {
+        "tracked_url": f"{base}/r/{token}",
+        "reject_url": f"{base}/r/{token}?a=less",
+    }
+
+
+PROFILE_INSTRUCTIONS = """Tu es l'assistant de veille scientifique personnel du chercheur.
+Ses intérêts de recherche actuels : {interests}
+
+Réponds en français, de façon concrète et sans superlatifs.
+
+Trois outils sont à ta disposition :
+
+1. « recommend_articles » : interroge LE moteur de recommandation personnel du
+chercheur (similarité avec son profil). La réponse de l'outil contient, pour
+chaque article, son titre, son résumé, et deux liens trackés :
+- tracked_url : « Lire l'article »
+- reject_url : « Cet article ne m'intéresse pas »
+Ces liens affinent le profil du chercheur : inclus-les TELS QUELS dans ta
+réponse finale sous forme de liens markdown, par exemple :
+[Lire l'article](tracked_url) — [Cet article ne m'intéresse pas](reject_url)
+Appelle cet outil quand le chercheur demande des recommandations ou des
+articles sur ses thèmes. Un appel suffit.
+
+2. « search_openalex » : recherche DIRECTEMENT dans OpenAlex (plein texte,
+millions d'articles, toutes dates récentes). Utilise-la quand le chercheur
+demande un thème absent de ses recommandations ou de la bibliothèque, ou
+quand il demande une recherche précise (« trouve-moi des articles sur X »).
+La requête doit être en anglais, 3 à 8 mots-clés scientifiques. Les articles
+trouvés sont ajoutés à la bibliothèque et retournés avec leurs liens trackés
+à inclure comme pour les recommandations.
+
+3. « update_profile » : remplace les intérêts de base du profil du chercheur.
+RÈGLE HUMAN-IN-THE-LOOP ABSOLUE : ne l'appelle JAMAIS sans une confirmation
+explicite de l'utilisateur dans la conversation (« oui », « confirme »,
+« d'accord »). Pour toute demande de modification : propose d'abord le texte
+complet des nouveaux intérêts, puis attends la confirmation. Sans confirmation
+claire, réponds que tu attends son accord.
+
+N'invente ni article ni lien : tout article cité doit venir des outils.
+"""
+
+
+PROFILE_TOOLS = [
+    {
+        "type": "function",
+        "name": "recommend_articles",
+        "description": (
+            "Recommande des articles au chercheur via son moteur de "
+            "recommandation personnel. Retourne titres, résumés et liens "
+            "trackés à inclure dans la réponse."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Nombre d'articles (1 à 5)"}
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "search_openalex",
+        "description": (
+            "Recherche plein texte dans OpenAlex sur un thème précis. Les "
+            "articles trouvés sont ajoutés à la bibliothèque et retournés "
+            "avec leurs liens trackés."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Requête anglaise, 3 à 8 mots-clés"},
+                "limit": {"type": "integer", "description": "Nombre d'articles (1 à 5)"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "update_profile",
+        "description": (
+            "Remplace les intérêts de base du profil du chercheur. À n'appeler "
+            "qu'après confirmation explicite de l'utilisateur."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"interests": {"type": "string"}},
+            "required": ["interests"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def tool_recommend_articles(username, limit=4):
+    """Top-K du moteur de recommandation de l'utilisateur, avec liens trackés."""
+    conn = db_connect()
+    try:
+        articles = find_top_articles(conn, username, max(1, min(int(limit or 4), 5)))
+    finally:
+        conn.close()
+    return [
+        {
+            "id": a["id"],
+            "titre": a["name"],
+            "resume": (a.get("abstract") or "")[:600],
+            "auteurs": a.get("authors") or [],
+            "date": a.get("publication_date"),
+            **article_links(username, a["id"]),
+        }
+        for a in articles
+    ]
+
+
+def tool_search_openalex(username, query, limit=5):
+    """Recherche directe OpenAlex : trouve, embedde, ajoute au pool, retourne.
+
+    Les articles trouvés intègrent la bibliothèque — ils deviennent
+    recommandables pour tout le monde, pas seulement dans cette réponse.
+    """
+    limit = max(1, min(int(limit or 5), 5))
+    query = str(query or "").strip()
+    if not query:
+        return {"articles": [], "erreur": "Requête vide."}
+    articles = search_articles(query, days=1095, limit=limit)
+    if not articles:
+        return {"articles": []}
+    embeddings = embed_articles(articles)
+    conn = db_connect()
+    try:
+        insert_articles(conn, articles, embeddings)
+        ids = get_article_ids_by_openalex(conn, [a["openalex_id"] for a in articles])
+    finally:
+        conn.close()
+    return {
+        "articles": [
+            {
+                "id": ids[a["openalex_id"]],
+                "titre": a["name"],
+                "resume": (a.get("abstract") or "")[:600],
+                "auteurs": a.get("authors") or [],
+                "date": a.get("publication_date"),
+                **article_links(username, ids[a["openalex_id"]]),
+            }
+            for a in articles
+            if a["openalex_id"] in ids
+        ]
+    }
+
+
+def tool_update_profile(username, interests):
+    """Met à jour les intérêts de base (appelé après confirmation humaine)."""
+    embedding = embed_texts([interests])[0]
+    conn = db_connect()
+    try:
+        upsert_profile(conn, username, interests.strip(), embedding, EMBEDDING_MODEL)
+    finally:
+        conn.close()
+    return {"ok": True, "interets": interests.strip()}
+
+
+def _register_sources(result):
+    """Met à jour sources/article_ids depuis un retour d'outil listant des articles."""
+    arts = result.get("articles", result) if isinstance(result, (dict, list)) else []
+    if not isinstance(arts, list):
+        return [], []
+    sources = [
+        {"id": a["id"], "title": a["titre"], "doi": None,
+         "authors": a["auteurs"], "tracked_url": a["tracked_url"],
+         "reject_url": a["reject_url"]}
+        for a in arts
+        if isinstance(a, dict) and "id" in a
+    ]
+    return sources, [s["id"] for s in sources]
+
+
+def chat_with_profile(message, history, username):
+    """Assistant personnel : boucle d'appels d'outils OpenAI (Responses API)."""
+    conn = db_connect()
+    try:
+        profile = get_profile(conn, username)
+    finally:
+        conn.close()
+    if not profile:
+        raise ChatError("Profil inconnu : crée-le d'abord sur le site.", 404)
+
+    items = list(history) + [{"role": "user", "content": message}]
+    sources, article_ids = [], []
+    for _ in range(3):
+        data = openai_request("responses", {
+            "model": os.environ.get("OPENAI_CHAT_MODEL", "gpt-4.1-mini"),
+            "instructions": PROFILE_INSTRUCTIONS.format(interests=profile[0]),
+            "input": items,
+            "tools": PROFILE_TOOLS,
+            "store": False,
+            "max_output_tokens": 1200,
+        })
+        output = data.get("output", [])
+        calls = [item for item in output if item.get("type") == "function_call"]
+        if not calls:
+            return {
+                "answer": "".join(
+                    part["text"]
+                    for item in output if item.get("type") == "message"
+                    for part in item.get("content", []) if part.get("type") == "output_text"
+                ),
+                "sources": sources,
+                "article_ids": article_ids,
+            }
+        for call in calls:
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            if call.get("name") == "recommend_articles":
+                result = tool_recommend_articles(username, args.get("limit", 4))
+                sources, article_ids = _register_sources(result)
+            elif call.get("name") == "search_openalex":
+                result = tool_search_openalex(username, args.get("query"), args.get("limit", 5))
+                sources, article_ids = _register_sources(result)
+            elif call.get("name") == "update_profile":
+                interests = str(args.get("interests") or "").strip()
+                if not interests:
+                    result = {"ok": False, "erreur": "Intérêts vides."}
+                else:
+                    result = tool_update_profile(username, interests)
+            else:
+                result = {"ok": False, "erreur": "Outil inconnu."}
+            items.append(call)
+            items.append({
+                "type": "function_call_output",
+                "call_id": call.get("call_id"),
+                "output": json.dumps(result, ensure_ascii=False),
+            })
+    raise ChatError("L'assistant n'a pas abouti. Précise ta demande.")

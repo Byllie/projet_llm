@@ -67,7 +67,7 @@ def generate_content(interests, articles):
 def build_newsletter_html(username, interests, articles, content, tracked_urls):
     """Assemble le HTML de l'email avec les liens trackés.
 
-    articles : liste ordonnée ; tracked_urls : {openalex_id: url trackée}
+    articles : liste ordonnée ; tracked_urls : {openalex_id: {url, reject_url}}
     """
     parts = [
         "<html><body>",
@@ -76,7 +76,9 @@ def build_newsletter_html(username, interests, articles, content, tracked_urls):
         "<hr>",
     ]
     for art in articles:
-        url = tracked_urls.get(art["openalex_id"], "#")
+        links = tracked_urls.get(art["openalex_id"], {})
+        url = links.get("url", "#")
+        reject_url = links.get("reject_url")
         accroche = content["accroches"].get(short_id(art["openalex_id"]), "")
         auteurs = ", ".join(art.get("authors") or [])
         parts.append(f"<h3>{art['name']}</h3>")
@@ -85,6 +87,8 @@ def build_newsletter_html(username, interests, articles, content, tracked_urls):
         if art.get("abstract"):
             parts.append(f"<p><strong>Résumé :</strong> {art['abstract']}</p>")
         parts.append(f'<p><a href="{url}">Lire l\'article</a></p>')
+        if reject_url:
+            parts.append(f'<p><a href="{reject_url}">Cet article ne m\'intéresse pas</a></p>')
         parts.append("<hr>")
     parts.append(
         "<p>Les liens ci-dessus sont trackés : ton clic affine tes recommandations "
