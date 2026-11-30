@@ -366,8 +366,11 @@ def tool_update_profile(username, interests):
 
 
 def _register_sources(result):
-    """Met à jour sources/article_ids depuis un retour d'outil listant des articles."""
-    arts = result.get("articles", result) if isinstance(result, (dict, list)) else []
+    """Met à jour sources/article_ids depuis un retour d'outil listant des articles.
+
+    recommend_articles renvoie une liste ; search_openalex un {"articles": [...]}.
+    """
+    arts = result.get("articles") if isinstance(result, dict) else result
     if not isinstance(arts, list):
         return [], []
     sources = [
